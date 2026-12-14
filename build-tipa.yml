@@ -1,0 +1,92 @@
+name: Build TIPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-14
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Theos + iOS SDK
+        run: |
+          set -euo pipefail
+          THEOS="$RUNNER_TEMP/theos"
+          echo "THEOS=$THEOS" >> "$GITHUB_ENV"
+          echo "$THEOS/bin" >> "$GITHUB_PATH"
+
+          git clone --recursive --depth 1 https://github.com/theos/theos.git "$THEOS"
+          mkdir -p "$THEOS/sdks"
+
+          git clone --depth 1 --filter=blob:none --sparse https://github.com/theos/sdks.git "$RUNNER_TEMP/sdks-src"
+          cd "$RUNNER_TEMP/sdks-src"
+          SDK=""
+          for c in iPhoneOS15.6.sdk iPhoneOS16.5.sdk iPhoneOS17.5.sdk iPhoneOS18.2.sdk; do
+            if git sparse-checkout set "$c" >/dev/null 2>&1 && [ -d "$c" ]; then SDK="$c"; break; fi
+          done
+          if [ -z "$SDK" ]; then
+            git sparse-checkout disable
+            SDK="$(ls -d iPhoneOS*.sdk | sort -V | tail -n 1)"
+          fi
+          echo "Using SDK: $SDK"
+          cp -R "$SDK" "$THEOS/sdks/"
+          ls "$THEOS/sdks"
+
+          if [ ! -x "$THEOS/bin/ldid" ]; then
+            echo "ldid missing, trying brew"
+            brew install ldid-procursus || true
+            ln -sf "$(command -v ldid)" "$THEOS/bin/ldid" || true
+          fi
+          "$THEOS/bin/ldid" -h 2>&1 | head -n 1 || true
+
+      - name: Build remote payloads (4 x 16KB)
+        run: bash scripts/build_remote.sh
+
+      - name: Compile app with Theos
+        run: |
+          set -x
+          make clean
+          make FINALPACKAGE=1 ARCHS=arm64
+
+      - name: Package .tipa
+        run: |
+          set -euo pipefail
+          APP="$(find .theos -type d -name 'WUIYNLCHEAT.app' | head -n 1)"
+          if [ -z "$APP" ]; then echo "!! WUIYNLCHEAT.app not found"; exit 1; fi
+          echo "App bundle: $APP"
+
+          rm -rf build/Payload
+          mkdir -p build/Payload
+          cp -R "$APP" build/Payload/WUIYNLCHEAT.app
+          find build/Payload -name '*.o' -delete 2>/dev/null || true
+          chmod +x build/Payload/WUIYNLCHEAT.app/WUIYNLCHEAT
+
+          LDID="$(command -v ldid || echo "$THEOS/bin/ldid")"
+          "$LDID" -SResources/entitlements.plist build/Payload/WUIYNLCHEAT.app/WUIYNLCHEAT
+
+          cd build
+          rm -f WUIYNLCHEAT.tipa
+          zip -qry WUIYNLCHEAT.tipa Payload
+
+      - name: Verify package
+        run: |
+          ls -l build/WUIYNLCHEAT.tipa
+          unzip -l build/WUIYNLCHEAT.tipa | sed -n '1,25p'
+          file build/Payload/WUIYNLCHEAT.app/WUIYNLCHEAT
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: WUIYNLCHEAT-tipa
+          path: build/WUIYNLCHEAT.tipa
+          if-no-files-found: error
+          retention-days: 30
