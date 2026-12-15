@@ -1,92 +1,331 @@
+# ============================================================================
+#  LƯU THÀNH:  .github/workflows/build-tipa.yml        (đè lên file cũ)
+#  Cần kèm:    .github/actions/build-tipa/action.yml   (nội dung file build-tipa-action.yml)
+#
+#  Dòng chảy:  plan -> attempt-1 -> attempt-2 -> attempt-3 -> publish -> verdict
+#
+#  * attempt-N chỉ chạy khi lần trước KHÔNG chạy xong: GitHub không cấp được máy,
+#    hoặc máy chết giữa chừng. Build lỗi thật thì dừng luôn, không đổi runner.
+#  * Thứ tự runner: ô "runners" khi chạy tay > biến repo TIPA_RUNNERS > mặc định bên dưới.
+#  * Lần chết vì hết máy vẫn hiện đỏ trong danh sách job. Kết quả thật nằm ở job
+#    "Chốt kết quả" (verdict): xanh nghĩa là có một lần build xong.
+#
+#  Biến repo tuỳ chọn (Settings > Secrets and variables > Actions > Variables):
+#    TIPA_RUNNERS, TIPA_SCHEME, TIPA_XCODE, TIPA_EXTRA_ARGS,
+#    TIPA_BUILD_COMMAND + TIPA_APP_PATH  (cho repo dùng Theos/make thay vì Xcode)
+# ============================================================================
 name: Build TIPA
 
 on:
-  workflow_dispatch:
   push:
-    branches: [ main, master ]
+    branches: ["**"]
+    tags: ["v*"]
+    paths-ignore:
+      - "**.md"
+      - "LICENSE"
+  workflow_dispatch:
+    inputs:
+      runners:
+        description: "Runner theo thứ tự dự phòng, cách nhau dấu phẩy, tối đa 3"
+        type: string
+        required: false
+        default: ""
+      scheme:
+        description: "Scheme Xcode, để trống thì tự dò"
+        type: string
+        required: false
+        default: ""
+      xcode_version:
+        description: "Bản Xcode, ví dụ 26.0, để trống thì dùng mặc định của máy"
+        type: string
+        required: false
+        default: ""
+
+concurrency:
+  group: build-tipa-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 permissions:
   contents: read
 
+env:
+  # macos-15-intel đi đầu vì thông báo thiếu máy chỉ réo tên runner arm64
+  DEFAULT_RUNNERS: "macos-15-intel,macos-latest,macos-15"
+
 jobs:
-  build:
-    runs-on: macos-26
-    timeout-minutes: 30
-
+  # --------------------------------------------------------------------------
+  plan:
+    name: Lên kế hoạch
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      r1: ${{ steps.pick.outputs.r1 }}
+      r2: ${{ steps.pick.outputs.r2 }}
+      r3: ${{ steps.pick.outputs.r3 }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Setup Theos + iOS SDK
+      - name: Chọn thứ tự runner
+        id: pick
+        shell: bash
+        env:
+          RAW: ${{ inputs.runners || vars.TIPA_RUNNERS || env.DEFAULT_RUNNERS }}
         run: |
           set -euo pipefail
-          THEOS="$RUNNER_TEMP/theos"
-          echo "THEOS=$THEOS" >> "$GITHUB_ENV"
-          echo "$THEOS/bin" >> "$GITHUB_PATH"
-
-          git clone --recursive --depth 1 https://github.com/theos/theos.git "$THEOS"
-          mkdir -p "$THEOS/sdks"
-
-          git clone --depth 1 --filter=blob:none --sparse https://github.com/theos/sdks.git "$RUNNER_TEMP/sdks-src"
-          cd "$RUNNER_TEMP/sdks-src"
-          SDK=""
-          for c in iPhoneOS15.6.sdk iPhoneOS16.5.sdk iPhoneOS17.5.sdk iPhoneOS18.2.sdk; do
-            if git sparse-checkout set "$c" >/dev/null 2>&1 && [ -d "$c" ]; then SDK="$c"; break; fi
+          i=0
+          seen=","
+          joined=""
+          IFS=',' read -r -a parts <<< "$RAW"
+          for p in "${parts[@]}"; do
+            p="$(printf '%s' "$p" | tr -d '[:space:]')"
+            [[ -n "$p" ]] || continue
+            if [[ ! "$p" =~ ^macos-[a-z0-9.-]+$ ]]; then
+              echo "::error::Runner '$p' không hợp lệ, chỉ nhận nhãn macos-*"
+              exit 1
+            fi
+            case "$seen" in *",$p,"*) continue ;; esac   # bỏ trùng
+            [[ $i -lt 3 ]] || break
+            i=$((i + 1))
+            seen="$seen$p,"
+            joined="${joined:+$joined → }$p"
+            echo "r$i=$p" >> "$GITHUB_OUTPUT"
           done
-          if [ -z "$SDK" ]; then
-            git sparse-checkout disable
-            SDK="$(ls -d iPhoneOS*.sdk | sort -V | tail -n 1)"
-          fi
-          echo "Using SDK: $SDK"
-          cp -R "$SDK" "$THEOS/sdks/"
-          ls "$THEOS/sdks"
+          [[ $i -gt 0 ]] || { echo "::error::Danh sách runner trống"; exit 1; }
+          k=$((i + 1))
+          while [[ $k -le 3 ]]; do
+            echo "r$k=" >> "$GITHUB_OUTPUT"
+            k=$((k + 1))
+          done
+          {
+            echo "### Thứ tự runner"
+            echo
+            echo "$joined"
+          } >> "$GITHUB_STEP_SUMMARY"
 
-          if [ ! -x "$THEOS/bin/ldid" ]; then
-            echo "ldid missing, trying brew"
-            brew install ldid-procursus || true
-            ln -sf "$(command -v ldid)" "$THEOS/bin/ldid" || true
-          fi
-          "$THEOS/bin/ldid" -h 2>&1 | head -n 1 || true
-
-      - name: Build remote payloads (4 x 16KB)
-        run: bash scripts/build_remote.sh
-
-      - name: Compile app with Theos
+  # --------------------------------------------------------------------------
+  attempt-1:
+    name: "Lần 1 · ${{ needs.plan.outputs.r1 }}"
+    needs: plan
+    runs-on: ${{ needs.plan.outputs.r1 }}
+    timeout-minutes: 45
+    continue-on-error: true
+    outputs:
+      started: ${{ steps.boot.outputs.started }}
+      finished: ${{ steps.done.outputs.finished }}
+      ok: ${{ steps.build.outcome == 'success' }}
+      tipa: ${{ steps.build.outputs.tipa }}
+      sha256: ${{ steps.build.outputs.sha256 }}
+    steps:
+      - name: Điểm danh (đã lên được máy)
+        id: boot
+        shell: bash
         run: |
-          set -x
-          make clean
-          make FINALPACKAGE=1 ARCHS=arm64
+          echo "started=true" >> "$GITHUB_OUTPUT"
+          echo "Máy: ${RUNNER_NAME:-?} | ${ImageOS:-?} ${ImageVersion:-?} | ${RUNNER_ARCH:-?}"
+      - name: Lấy mã nguồn
+        uses: actions/checkout@v6
+      - name: Build TIPA
+        id: build
+        uses: ./.github/actions/build-tipa
+        with:
+          artifact_name: tipa-${{ needs.plan.outputs.r1 }}
+          scheme: ${{ inputs.scheme || vars.TIPA_SCHEME }}
+          xcode_version: ${{ inputs.xcode_version || vars.TIPA_XCODE }}
+          extra_build_args: ${{ vars.TIPA_EXTRA_ARGS }}
+          build_command: ${{ vars.TIPA_BUILD_COMMAND }}
+          app_path: ${{ vars.TIPA_APP_PATH }}
+      - name: Điểm danh (chạy tới cuối)
+        id: done
+        if: ${{ always() }}
+        shell: bash
+        run: echo "finished=true" >> "$GITHUB_OUTPUT"
 
-      - name: Package .tipa
+  # --------------------------------------------------------------------------
+  attempt-2:
+    name: "Lần 2 · ${{ needs.plan.outputs.r2 }}"
+    needs: [plan, attempt-1]
+    if: ${{ !cancelled() && needs.plan.outputs.r2 != '' && needs.attempt-1.outputs.finished != 'true' }}
+    runs-on: ${{ needs.plan.outputs.r2 }}
+    timeout-minutes: 45
+    continue-on-error: true
+    outputs:
+      started: ${{ steps.boot.outputs.started }}
+      finished: ${{ steps.done.outputs.finished }}
+      ok: ${{ steps.build.outcome == 'success' }}
+      tipa: ${{ steps.build.outputs.tipa }}
+      sha256: ${{ steps.build.outputs.sha256 }}
+    steps:
+      - name: Điểm danh (đã lên được máy)
+        id: boot
+        shell: bash
+        run: |
+          echo "started=true" >> "$GITHUB_OUTPUT"
+          echo "Máy: ${RUNNER_NAME:-?} | ${ImageOS:-?} ${ImageVersion:-?} | ${RUNNER_ARCH:-?}"
+      - name: Lấy mã nguồn
+        uses: actions/checkout@v6
+      - name: Build TIPA
+        id: build
+        uses: ./.github/actions/build-tipa
+        with:
+          artifact_name: tipa-${{ needs.plan.outputs.r2 }}
+          scheme: ${{ inputs.scheme || vars.TIPA_SCHEME }}
+          xcode_version: ${{ inputs.xcode_version || vars.TIPA_XCODE }}
+          extra_build_args: ${{ vars.TIPA_EXTRA_ARGS }}
+          build_command: ${{ vars.TIPA_BUILD_COMMAND }}
+          app_path: ${{ vars.TIPA_APP_PATH }}
+      - name: Điểm danh (chạy tới cuối)
+        id: done
+        if: ${{ always() }}
+        shell: bash
+        run: echo "finished=true" >> "$GITHUB_OUTPUT"
+
+  # --------------------------------------------------------------------------
+  attempt-3:
+    name: "Lần 3 · ${{ needs.plan.outputs.r3 }}"
+    needs: [plan, attempt-1, attempt-2]
+    if: >-
+      ${{ !cancelled()
+      && needs.plan.outputs.r3 != ''
+      && needs.attempt-1.outputs.finished != 'true'
+      && needs.attempt-2.outputs.finished != 'true' }}
+    runs-on: ${{ needs.plan.outputs.r3 }}
+    timeout-minutes: 45
+    continue-on-error: true
+    outputs:
+      started: ${{ steps.boot.outputs.started }}
+      finished: ${{ steps.done.outputs.finished }}
+      ok: ${{ steps.build.outcome == 'success' }}
+      tipa: ${{ steps.build.outputs.tipa }}
+      sha256: ${{ steps.build.outputs.sha256 }}
+    steps:
+      - name: Điểm danh (đã lên được máy)
+        id: boot
+        shell: bash
+        run: |
+          echo "started=true" >> "$GITHUB_OUTPUT"
+          echo "Máy: ${RUNNER_NAME:-?} | ${ImageOS:-?} ${ImageVersion:-?} | ${RUNNER_ARCH:-?}"
+      - name: Lấy mã nguồn
+        uses: actions/checkout@v6
+      - name: Build TIPA
+        id: build
+        uses: ./.github/actions/build-tipa
+        with:
+          artifact_name: tipa-${{ needs.plan.outputs.r3 }}
+          scheme: ${{ inputs.scheme || vars.TIPA_SCHEME }}
+          xcode_version: ${{ inputs.xcode_version || vars.TIPA_XCODE }}
+          extra_build_args: ${{ vars.TIPA_EXTRA_ARGS }}
+          build_command: ${{ vars.TIPA_BUILD_COMMAND }}
+          app_path: ${{ vars.TIPA_APP_PATH }}
+      - name: Điểm danh (chạy tới cuối)
+        id: done
+        if: ${{ always() }}
+        shell: bash
+        run: echo "finished=true" >> "$GITHUB_OUTPUT"
+
+  # --------------------------------------------------------------------------
+  publish:
+    name: Phát hành
+    needs: [attempt-1, attempt-2, attempt-3]
+    # không dùng needs.*.result: continue-on-error làm job hỏng vẫn báo "success"
+    if: >-
+      ${{ !cancelled() && (needs.attempt-1.outputs.ok == 'true'
+      || needs.attempt-2.outputs.ok == 'true'
+      || needs.attempt-3.outputs.ok == 'true') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Gom artifact
+        uses: actions/download-artifact@v8
+        with:
+          pattern: tipa-*
+          merge-multiple: true
+          path: dist
+
+      - name: Soát checksum
+        shell: bash
         run: |
           set -euo pipefail
-          APP="$(find .theos -type d -name 'WUIYNLCHEAT.app' | head -n 1)"
-          if [ -z "$APP" ]; then echo "!! WUIYNLCHEAT.app not found"; exit 1; fi
-          echo "App bundle: $APP"
+          cd dist
+          ls -la
+          sha256sum -c ./*.sha256
 
-          rm -rf build/Payload
-          mkdir -p build/Payload
-          cp -R "$APP" build/Payload/WUIYNLCHEAT.app
-          find build/Payload -name '*.o' -delete 2>/dev/null || true
-          chmod +x build/Payload/WUIYNLCHEAT.app/WUIYNLCHEAT
-
-          LDID="$(command -v ldid || echo "$THEOS/bin/ldid")"
-          "$LDID" -SResources/entitlements.plist build/Payload/WUIYNLCHEAT.app/WUIYNLCHEAT
-
-          cd build
-          rm -f WUIYNLCHEAT.tipa
-          zip -qry WUIYNLCHEAT.tipa Payload
-
-      - name: Verify package
+      - name: Đăng lên Releases (chỉ khi đẩy tag v*)
+        if: ${{ startsWith(github.ref, 'refs/tags/v') }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
         run: |
-          ls -l build/WUIYNLCHEAT.tipa
-          unzip -l build/WUIYNLCHEAT.tipa | sed -n '1,25p'
-          file build/Payload/WUIYNLCHEAT.app/WUIYNLCHEAT
+          set -euo pipefail
+          if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" \
+              --title "$TAG" --generate-notes --verify-tag
+          fi
+          gh release upload "$TAG" dist/*.tipa dist/*.sha256 \
+            --repo "$GITHUB_REPOSITORY" --clobber
 
-      - name: Upload artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: WUIYNLCHEAT-tipa
-          path: build/WUIYNLCHEAT.tipa
-          if-no-files-found: error
-          retention-days: 30
+  # --------------------------------------------------------------------------
+  verdict:
+    name: Chốt kết quả
+    needs: [plan, attempt-1, attempt-2, attempt-3, publish]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Chốt hạ
+        shell: bash
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os
+
+          needs = json.loads(os.environ["NEEDS_JSON"])
+          plan = needs.get("plan") or {}
+          plan_out = plan.get("outputs") or {}
+
+          rows, ok_runner, real_fail, tried = [], "", False, 0
+
+          for n in (1, 2, 3):
+              job = needs.get(f"attempt-{n}") or {}
+              out = job.get("outputs") or {}
+              runner = plan_out.get(f"r{n}") or ""
+              if not runner or job.get("result") == "skipped":
+                  state = "bỏ qua (không cần)"
+              else:
+                  tried += 1
+                  if out.get("ok") == "true":
+                      state = "XONG"
+                      ok_runner = ok_runner or runner
+                  elif out.get("finished") == "true":
+                      state = "build lỗi thật"
+                      real_fail = True
+                  elif out.get("started") == "true":
+                      state = "máy chết giữa chừng"
+                  else:
+                      state = "GitHub không cấp được máy"
+              rows.append((n, runner or "-", state))
+
+          if ok_runner:
+              verdict, code = f"TIPA xong trên `{ok_runner}`.", 0
+          elif plan.get("result") != "success":
+              verdict, code = "Bước lên kế hoạch hỏng, xem log job 'Lên kế hoạch'.", 1
+          elif real_fail:
+              verdict, code = ("Build lỗi thật, không phải do hết máy. "
+                               "Mở log bước build hoặc tải artifact log-*."), 1
+          else:
+              verdict, code = (f"GitHub không cấp nổi máy macOS cho cả {tried} lần thử. "
+                               "Chờ một lúc rồi Re-run, hoặc đổi danh sách runner (biến repo TIPA_RUNNERS)."), 1
+
+          lines = ["### Kết quả Build TIPA", "",
+                   "| Lần | Runner | Trạng thái |", "|---|---|---|"]
+          lines += [f"| {n} | `{r}` | {s} |" for n, r, s in rows]
+          lines += ["", f"**{verdict}**"]
+
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as fh:
+              fh.write("\n".join(lines) + "\n")
+
+          print(("::notice::" if code == 0 else "::error::") + verdict)
+          raise SystemExit(code)
+          PY
