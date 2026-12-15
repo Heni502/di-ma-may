@@ -50,7 +50,7 @@ permissions:
 
 env:
   # macos-15-intel đi đầu vì thông báo thiếu máy chỉ réo tên runner arm64
-  DEFAULT_RUNNERS: "macos-15-intel,macos-latest,macos-15"
+  DEFAULT_RUNNERS: "macos-15,macos-latest,macos-15"
 
 jobs:
   # --------------------------------------------------------------------------
